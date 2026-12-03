@@ -4977,6 +4977,7 @@ static void fajita_status_segments(void);
 static thread_call_t fajita_bar_call;
 /* Counted in iokit/Kernel/MiniIOMobileFramebuffer.cpp: the frames the window
  * server hands over, and how many of those named a surface. */
+extern unsigned fajita_audio_stage[6];
 extern unsigned fajita_wifi_stage[6];
 extern unsigned fajita_inject_hits, fajita_inject_backboardd;
 extern unsigned fajita_flip_count;
@@ -5080,12 +5081,13 @@ fajita_status_segments(void)
 	uint32_t gap = 4;
 	uint32_t c[6];
 
-	for (uint32_t i = 0; i < 6; i++) {
-		uint32_t v = fajita_wifi_stage[i];
+	for (uint32_t i = 0; i < 5; i++) {
+		uint32_t v = fajita_audio_stage[i];
 		c[i] = v == 0 ? 0xff202020u :
 		       v == 1 ? 0xffffd600u :
 		       v == 2 ? 0xff00c853u : 0xffd50000u;
 	}
+	c[5] = fajita_gpu_kept() ? 0xff00c853u : 0xffd50000u;
 
 	for (uint32_t i = 0; i < 6; i++) {
 		uint32_t x0 = i * seg;
