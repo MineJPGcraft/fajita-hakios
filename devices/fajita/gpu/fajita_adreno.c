@@ -3808,6 +3808,92 @@ fajita_brightness_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, 
 SYSCTL_PROC(_kern, OID_AUTO, fajita_brightness, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL, 0,
     fajita_brightness_sysctl, "I", "the panel's brightness, 2..1023 (DCS 0x51); 0 = display off (DCS 0x28)");
 
+/*
+ * kern.fajita_gl: what the window server's library found when it decided
+ * whether to load our OpenGL ES. userland/src/inject.c writes it from
+ * backboardd's constructor, where the kernel log is long gone and the screen is
+ * the only channel: the value is shown on the bar at the bottom of the panel,
+ * so a boot that ends black still says which branch it took.
+ *
+ *   0  nothing yet            1  service absent (no GL library loaded)
+ *   2  dlopen of the library failed                3  loaded, CoreAnimation uses it
+ */
+static int fajita_gl_state;
+static int
+fajita_gl_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int value = fajita_gl_state;
+	int error;
+
+	/*
+	 * sysctl_io_number both reads and writes: it copies the caller's value
+	 * into `value` on a write. Storing it back is the whole point of this
+	 * sysctl -- without it the window server's answer never reaches the bar,
+	 * and the bar stays grey as if the library had never been loaded.
+	 */
+	error = sysctl_io_number(req, value, sizeof(value), &value, NULL);
+	if (error == 0 && (req->newptr != USER_ADDR_NULL || (req->newlen != 0 && req->newptr != NULL))) {
+		fajita_gl_state = value;
+	}
+	return error;
+}
+SYSCTL_PROC(_kern, OID_AUTO, fajita_gl, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL, 0,
+    fajita_gl_sysctl, "I", "what the window server found when it looked for our OpenGL ES");
+
+/* kern.fajita_draws: the window server's frames, draws, triangles and clears,
+ * as eagl.c counts them (four ints). Written from its frame loop, where the
+ * kernel log is already gone; the bar shows the numbers so a black panel still
+ * says whether CoreAnimation drew anything at all through our library. */
+int fajita_draws[4];
+static int
+fajita_draws_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int value[4];
+	int error;
+
+	memcpy(value, fajita_draws, sizeof(value));
+	error = sysctl_io_opaque(req, value, sizeof(value), NULL);
+	if (error == 0 && req->newptr != USER_ADDR_NULL) {
+		memcpy(fajita_draws, value, sizeof(fajita_draws));
+	}
+	return error;
+}
+SYSCTL_PROC(_kern, OID_AUTO, fajita_draws, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL, 0,
+    fajita_draws_sysctl, "I", "the window server's frames, draws, triangles, clears");
+
+extern void loader_log_line(const char *line);
+
+/*
+ * kern.fajita_say: a line from the window server's library into the log the
+ * boot loader keeps reading. That library (userland/src/eagl.c) writes what it
+ * does to stderr, which launchd points at /dev/console -- and once the window
+ * server owns the screen that is the one place nobody can read. The loader's
+ * ring is still being sampled every two seconds, so anything written here is
+ * seen; without it every word eagl.c says about a failed frame is lost exactly
+ * when it is needed.
+ */
+static int
+fajita_say_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	char line[512];
+	size_t len = sizeof(line) - 1;
+	int error;
+
+	if (req->newptr == USER_ADDR_NULL) {
+		return 0;
+	}
+	error = SYSCTL_IN(req, line, MIN(req->newlen, sizeof(line) - 1));
+	if (error != 0) {
+		return error;
+	}
+	len = MIN(req->newlen, sizeof(line) - 1);
+	line[len] = 0;
+	loader_log_line(line);
+	return 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, fajita_say, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL, 0,
+    fajita_say_sysctl, "A", "a line from the window server's library, into the loader's log");
+
 static void
 fajita_bl_thread(__unused void *parameter, __unused wait_result_t result)
 {
@@ -4887,6 +4973,22 @@ fajita_gpu_stop(void)
 
 static uint32_t fajita_keep_delay_ms = 20000;
 static void fajita_gpu_start_by_itself(void);
+static void fajita_status_segments(void);
+static thread_call_t fajita_bar_call;
+/* Counted in iokit/Kernel/MiniIOMobileFramebuffer.cpp: the frames the window
+ * server hands over, and how many of those named a surface. */
+extern unsigned fajita_inject_hits, fajita_inject_backboardd;
+extern unsigned fajita_flip_count;
+extern unsigned fajita_flip_layered;
+extern unsigned fajita_flip_set, fajita_flip_sid, fajita_flip_enabled, fajita_flip_cleared;
+extern unsigned fajita_flip_reason;
+extern unsigned fajita_scan_count, fajita_scan_pixel, fajita_scan_set;
+extern unsigned fajita_scan_shape, fajita_scan_usable;
+extern unsigned fajita_rect_src, fajita_rect_surf, fajita_rect_dst, fajita_rect_rejected;
+extern unsigned fajita_rect_panel, fajita_rect_panel2, fajita_rect_panel_size, fajita_rect_unscaled;
+extern unsigned fajita_surface_ok, fajita_surface_bad, fajita_surface_live;
+extern unsigned fajita_blank_count;
+static void fajita_boot_watch(const char *why);
 static void fajita_keep_thread(void *arg, wait_result_t result);
 
 /* Runs gpu=1's bring-up off the boot thread, once the system can report a fault. */
@@ -4904,19 +5006,191 @@ fajita_keep_thread(void *arg, __unused wait_result_t result)
 	thread_terminate(current_thread());
 }
 
+/*
+ * A bar across the bottom of the console, drawn straight into the frame buffer
+ * the loader mapped: on this phone the kernel log reaches no storage, and a
+ * black screen says nothing. Green means the GPU was kept for the window
+ * server, red that it was not; the bar's width is the step this run asked for.
+ */
+/* One horizontal run of the bar, in pixels [from, to) of a width-long row. */
+static void
+fajita_status_run(uint32_t from, uint32_t to, uint32_t colour)
+{
+	volatile uint32_t *fb = (volatile uint32_t *)vinfo.v_baseaddr;
+	uint32_t width = vinfo.v_rowbytes / 4, height = vinfo.v_height;
+
+	if (fb == NULL || width == 0 || height < 24) {
+		return;
+	}
+	if (to > width) { to = width; }
+	if (from >= to) { return; }
+	for (uint32_t row = height - 16; row < height - 4; row++) {
+		for (uint32_t x = from; x < to; x++) {
+			fb[row * width + x] = colour;
+		}
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+}
+
+/*
+ * The whole bar, in one place: five equal segments, each drawing only inside
+ * its own fifth so nothing can overlap (that mistake cost two rounds).
+ *
+ *   1 GPU kept            green kept / red not
+ *   2 Mesa driver         light green freedreno / red softpipe / grey unknown
+ *   3 surfaceBuffer()     white ok / magenta refused / grey never asked
+ *   4 frames arriving     white yes / dark none
+ *   5 the panel was given white real pixels / amber little / blue empty /
+ *                         red discarded / magenta rectangle refused / dark none
+ */
+static void
+fajita_status_segments(void)
+{
+	/*
+	 * One bar, three parts, and only three: what the GPU is, what the window
+	 * server's library is doing, and -- the half of it that matters now --
+	 * whether a frame reaches the screen.
+	 *
+	 *   left   green  the GPU is kept and Mesa drives it (settled; one block
+	 *                  instead of two, because two settled answers cost more
+	 *                  to read than they are worth)
+	 *   middle how far CoreAnimation got through our GL: dark nothing, blue
+	 *          frames but no draw, amber draws but no triangles, white drawing
+	 *   right  the frame itself: white a picture reached the panel, magenta
+	 *          the window server called the layer empty, red the frame was
+	 *          discarded, cyan a surface was never attached, dark nothing yet
+	 */
+	/*
+	 * Stage-2 6-block colour bar (all stage-1 checks passed, screen black after logo):
+	 *   1 GPU fence:       dark=0 submits, red=submitted but 0 completed (GPU hang!),
+	 *                      yellow=stalled (>4 behind), green=fences completing
+	 *   2 copySurface:     dark=0 calls, green=running
+	 *   3 IOSurface live:  red=0 (surface is all black!), yellow=1..50, green=>50 (has picture!)
+	 *   4 Panel FB live:   red=0 (panel FB is all black!), yellow=1..50, green=>50 (FB has picture!)
+	 *   5 Rect check:      red=rejected, dark=0, magenta=h==0, cyan=h<2000, green=h>=2000
+	 *   6 eagl frames:     dark=0, blue=1..4 (hung early), green=>=5 (still rendering)
+	 */
+	uint32_t width = vinfo.v_rowbytes / 4;
+	uint32_t seg = width / 6;
+	uint32_t gap = 4;
+	uint32_t c[6];
+	uint32_t last_done = fajita_gpu_last();
+
+	c[0] = keep_fence == 0              ? 0xff202020u :
+	       last_done == 0               ? 0xffd50000u :
+	       (keep_fence - last_done) > 4 ? 0xffffd600u : 0xff00c853u;
+
+	c[1] = fajita_scan_count > 0 ? 0xff00c853u : 0xff202020u;
+
+	c[2] = fajita_surface_live == 0  ? 0xffd50000u :
+	       fajita_surface_live <= 50 ? 0xffffd600u : 0xff00c853u;
+
+	c[3] = fajita_scan_pixel == 0  ? 0xffd50000u :
+	       fajita_scan_pixel <= 50 ? 0xffffd600u : 0xff00c853u;
+
+	c[4] = fajita_rect_rejected != 0            ? 0xffd50000u :
+	       fajita_rect_panel2 == 0              ? 0xff202020u :
+	       (fajita_rect_panel2 & 0xffff) == 0   ? 0xffff00ffu :
+	       (fajita_rect_panel2 & 0xffff) < 2000 ? 0xff00b8d4u : 0xff00c853u;
+
+	c[5] = fajita_draws[0] == 0 ? 0xff202020u :
+	       fajita_draws[0] < 5  ? 0xff2962ffu : 0xff00c853u;
+
+	for (uint32_t i = 0; i < 6; i++) {
+		uint32_t x0 = i * seg;
+		uint32_t x1 = (i == 5) ? width : (i + 1) * seg - gap;
+		fajita_status_run(x0, x1, c[i]);
+		if (i < 5) {
+			fajita_status_run(x1, (i + 1) * seg, 0xff000000u);
+		}
+	}
+}
+
+static void fajita_bar_tick(thread_call_param_t p0, thread_call_param_t p1);
+
+/* Repaint the bottom bar every couple of seconds for as long as the machine is
+ * up. The kernel log stops reaching anyone once the window server takes the
+ * screen, and a bar drawn once is painted over by whatever comes next; a timer
+ * is the only thing that keeps saying what the GPU's state is after that. */
+static void
+fajita_bar_tick(thread_call_param_t p0, thread_call_param_t p1)
+{
+	uint64_t deadline;
+
+	(void)p0; (void)p1;
+	if (gmu_last_step != 0) {
+		/*
+		 * Left third: the GPU. Middle third: what the window server's library
+		 * found when it looked for our OpenGL ES (kern.fajita_gl) -- grey
+		 * until it has said, orange service absent, yellow dlopen failed,
+		 * green loaded. Right third: how far the GPU steps got.
+		 * So a black screen still reads as "which of these failed".
+		 */
+		/*
+		 * Five facts, one bar, each in its own fifth so nothing overlaps.
+		 * The first two are settled (green = the GPU is kept, light green =
+		 * Mesa drives it); they stay only as a baseline to read the rest
+		 * against. The last three are what a black panel can hide:
+		 *   1 GPU kept            2 Mesa driver
+		 *   3 surfaceBuffer()     4 frames arriving     5 what was drawn
+		 */
+		fajita_status_segments();
+	}
+	clock_interval_to_deadline(2, NSEC_PER_SEC, &deadline);
+	thread_call_enter_delayed(fajita_bar_call, deadline);
+}
+
+static void
+fajita_boot_watch(const char *why)
+{
+	uint64_t deadline;
+
+	printf("fajitagpu: boot outcome: %s; a bar at the bottom keeps saying so\n", why);
+	if (fajita_bar_call == NULL) {
+		fajita_bar_call = thread_call_allocate(fajita_bar_tick, NULL);
+	}
+	if (fajita_bar_call != NULL) {
+		clock_interval_to_deadline(2, NSEC_PER_SEC, &deadline);
+		thread_call_enter_delayed(fajita_bar_call, deadline);
+	}
+	(void)why;
+}
+
 /* Boot-arg gpu=1 on this phone: the steps to the 3D core's first commands, then nothing is stopped and the service starts. */
 static void
 fajita_gpu_start_by_itself(void)
 {
+	uint32_t limit = 21;
+
+	/*
+	 * fajitagpu_sync=N: run only the first N steps synchronously, then hand
+	 * over as usual. The whole point is to find the step that cannot run in
+	 * BSD init's context: gpu=1 with all 21 has lost the machine before it
+	 * could report anything, so each boot takes one more step and the last
+	 * one that survived says where the boundary is.
+	 */
+	PE_parse_boot_argn("fajitagpu_sync", &limit, sizeof(limit));
+	if (limit == 0 || limit > 21) {
+		limit = 21;
+	}
 	fajita_keep = true;
-	gmu_last_step = 21;
+	gmu_last_step = limit;
 	stale_stop();
-	for (uint32_t step = 1; step <= 21 && step <= STEPS; step++) {
+	for (uint32_t step = 1; step <= limit && step <= STEPS; step++) {
 		if (!steps[step - 1]()) {
 			printf("fajitagpu: step %u: stopped; the steps after it are not attempted\n", step);
 			break;
 		}
 	}
+	/*
+	 * Paint the outcome as a bar across the bottom of the console before doing
+	 * anything irreversible. On this phone the kernel log is not written to
+	 * storage (loader: no_log_write) and the screen is the only channel, so a
+	 * boot that ends black says nothing at all about which of these two
+	 * branches it took. One bar, one colour: green kept, red not kept, and
+	 * the width is how far the steps got.
+	 */
+	fajita_status_segments();
 	if (gpu_kept) {
 		uint32_t test = 0;
 
@@ -4924,11 +5198,13 @@ fajita_gpu_start_by_itself(void)
 			fajita_gpu_selftest();
 		}
 		RedwoodGPUStart();
+		fajita_boot_watch("kept");
 		return;
 	}
 	teardown();
 	zap_release();
 	fajita_keep = false;
+	fajita_boot_watch("not kept");
 	printf("fajitagpu: THE GPU IS NOT STARTED; the system draws with its software renderer\n");
 }
 
@@ -4952,28 +5228,23 @@ fajita_adreno_init(void)
 	if (!PE_parse_boot_argn("fajitagpu", &last, sizeof(last)) || last == 0) {
 		if (PE_parse_boot_argn("gpu", &only, sizeof(only)) && only) {
 			/*
-			 * Not here. This runs inside BSD's init, on the one thread the
-			 * rest of the system is waiting for; the twenty-one steps map
-			 * MMIO, program the SMMU and call TrustZone, and taking a fault
-			 * among them at this point loses the machine before anything can
-			 * report it -- which is what gpu=1 did: the screen went black
-			 * right after the boot stub and the phone came back in EDL.
-			 * Start it on its own thread after the system is up, the way
-			 * fajitagpu=N already did, and let fajitagpu_keep_delay=Ms choose
-			 * when. gpu=1 alone therefore no longer brings the GPU up
-			 * synchronously.
+			 * Synchronously, in BSD init, before any program runs.
+			 *
+			 * This is not a preference, it is the only order that works:
+			 * src/inject.c's constructor asks the registry for "RedwoodGPU"
+			 * the instant backboardd loads libredwood.dylib, and answers
+			 * "no GPU to draw with" for good if the service is not there yet
+			 * -- the constructor is not run again. A later start (a thread, a
+			 * delay) therefore always loses, which is why every asynchronous
+			 * attempt ended in the same black screen with the window server on
+			 * its own software renderer.
+			 *
+			 * It was moved off this path because all 21 steps at once lost
+			 * the machine before anything could report it. fajitagpu_sync=N
+			 * runs only the first N of them, so that each boot takes one more
+			 * step than the last and the one that survives names the boundary.
 			 */
-			uint32_t delay_ms = 20000;
-
-			PE_parse_boot_argn("fajitagpu_keep_delay", &delay_ms, sizeof(delay_ms));
-			if (delay_ms < 1000) { delay_ms = 1000; }
-			if (delay_ms > 120000) { delay_ms = 120000; }
-			fajita_keep_delay_ms = delay_ms;
-			if (kernel_thread_start(fajita_keep_thread, NULL, &thread) == KERN_SUCCESS) {
-				thread_deallocate(thread);
-			} else {
-				printf("fajitagpu: no thread for the kept GPU; the system keeps its software renderer\n");
-			}
+			fajita_gpu_start_by_itself();
 			return;
 		}
 		return;

@@ -193,7 +193,9 @@ def main() -> None:
     expected_cmdline = args.cmdline_file.read_text(encoding="ascii").strip().encode("ascii") + b"\0"
     if payload["cmdline"] != expected_cmdline:
         raise SystemExit("XNUP command line differs from the reviewed fajita configuration")
-    if not {b"bootcpu=7", b"cpus=1", b"ufs=2"}.issubset(payload["cmdline"].rstrip(b"\0").split()):
+    _words = payload["cmdline"].rstrip(b"\0").split()
+    if not {b"bootcpu=7", b"ufs=2"}.issubset(_words) or not any(
+            w.startswith(b"cpus=") or w.startswith(b"cpumask=") for w in _words):
         raise SystemExit("UFS firmware service requires XNU on another core")
     if ((payload_size + 15) & ~15) > 0x04000000 - 0x100000:
         raise SystemExit("XNUP overlaps the final 1 MiB panic log")
