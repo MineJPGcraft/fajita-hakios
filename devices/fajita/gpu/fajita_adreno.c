@@ -4977,6 +4977,7 @@ static void fajita_status_segments(void);
 static thread_call_t fajita_bar_call;
 /* Counted in iokit/Kernel/MiniIOMobileFramebuffer.cpp: the frames the window
  * server hands over, and how many of those named a surface. */
+extern unsigned fajita_wifi_stage[6];
 extern unsigned fajita_inject_hits, fajita_inject_backboardd;
 extern unsigned fajita_flip_count;
 extern unsigned fajita_flip_layered;
@@ -5061,40 +5062,25 @@ fajita_status_segments(void)
 	 *          discarded, cyan a surface was never attached, dark nothing yet
 	 */
 	/*
-	 * Stage-2 6-block colour bar (all stage-1 checks passed, screen black after logo):
-	 *   1 GPU fence:       dark=0 submits, red=submitted but 0 completed (GPU hang!),
-	 *                      yellow=stalled (>4 behind), green=fences completing
-	 *   2 copySurface:     dark=0 calls, green=running
-	 *   3 IOSurface live:  red=0 (surface is all black!), yellow=1..50, green=>50 (has picture!)
-	 *   4 Panel FB live:   red=0 (panel FB is all black!), yellow=1..50, green=>50 (FB has picture!)
-	 *   5 Rect check:      red=rejected, dark=0, magenta=h==0, cyan=h<2000, green=h>=2000
-	 *   6 eagl frames:     dark=0, blue=1..4 (hung early), green=>=5 (still rendering)
+	 * Wi-Fi 6-block colour bar:
+	 *   1 modem_a read:   dark=0, yellow=waiting, green=readable, red=timeout
+	 *   2 mss_w2e:        dark=0, yellow=running, green=returned
+	 *   3 SERVER_ARRIVE:  dark=0, green=arrived
+	 *   4 MSA_READY/pwr:  dark=0, yellow=msa_ready, green=power_on, red=power_fail
+	 *   5 FW_READY:       dark=0, green=fw_ready, red=error
+	 *   6 GPU keep (ref): green=gpu_kept, red=not kept
 	 */
 	uint32_t width = vinfo.v_rowbytes / 4;
 	uint32_t seg = width / 6;
 	uint32_t gap = 4;
 	uint32_t c[6];
-	uint32_t last_done = fajita_gpu_last();
 
-	c[0] = keep_fence == 0              ? 0xff202020u :
-	       last_done == 0               ? 0xffd50000u :
-	       (keep_fence - last_done) > 4 ? 0xffffd600u : 0xff00c853u;
-
-	c[1] = fajita_scan_count > 0 ? 0xff00c853u : 0xff202020u;
-
-	c[2] = fajita_surface_live == 0  ? 0xffd50000u :
-	       fajita_surface_live <= 50 ? 0xffffd600u : 0xff00c853u;
-
-	c[3] = fajita_scan_pixel == 0  ? 0xffd50000u :
-	       fajita_scan_pixel <= 50 ? 0xffffd600u : 0xff00c853u;
-
-	c[4] = fajita_rect_rejected != 0            ? 0xffd50000u :
-	       fajita_rect_panel2 == 0              ? 0xff202020u :
-	       (fajita_rect_panel2 & 0xffff) == 0   ? 0xffff00ffu :
-	       (fajita_rect_panel2 & 0xffff) < 2000 ? 0xff00b8d4u : 0xff00c853u;
-
-	c[5] = fajita_draws[0] == 0 ? 0xff202020u :
-	       fajita_draws[0] < 5  ? 0xff2962ffu : 0xff00c853u;
+	for (uint32_t i = 0; i < 6; i++) {
+		uint32_t v = fajita_wifi_stage[i];
+		c[i] = v == 0 ? 0xff202020u :
+		       v == 1 ? 0xffffd600u :
+		       v == 2 ? 0xff00c853u : 0xffd50000u;
+	}
 
 	for (uint32_t i = 0; i < 6; i++) {
 		uint32_t x0 = i * seg;
@@ -5136,7 +5122,7 @@ fajita_bar_tick(thread_call_param_t p0, thread_call_param_t p1)
 		 */
 		fajita_status_segments();
 	}
-	clock_interval_to_deadline(2, NSEC_PER_SEC, &deadline);
+	clock_interval_to_deadline(200, NSEC_PER_MSEC, &deadline);
 	thread_call_enter_delayed(fajita_bar_call, deadline);
 }
 
