@@ -5047,6 +5047,11 @@ fajita_status_run(uint32_t from, uint32_t to, uint32_t colour)
 static void
 fajita_status_segments(void)
 {
+	uint32_t diag = 0;
+
+	if (!PE_parse_boot_argn("fajita_gpu_diag", &diag, sizeof(diag)) || !diag) {
+		return;
+	}
 	/*
 	 * One bar, three parts, and only three: what the GPU is, what the window
 	 * server's library is doing, and -- the half of it that matters now --
