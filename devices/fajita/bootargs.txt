@@ -1,1 +1,1 @@
-bootcpu=7 cpus=4 ufs=2 root_apfs=ufs_darwin vtimer_intid=19 fajita_touch=1 fajita_touch_power=1 fajita_touch_diag=1 fajita_touch_delay_ms=10000 fajita_touch_panel=1 touch_lat=1 gpu=1 siri_orb=0 caenv=FD_MESA_DEBUG=sysmem fb_partial=0 fb_drop=0 fb_flip=1 fb_native=1 sb_fps_clamp=1
+bootcpu=7 cpus=4 ufs=2 root_apfs=ufs_darwin vtimer_intid=19 fajita_touch=1 fajita_touch_power=1 fajita_touch_delay_ms=5000 fajita_touch_poll_us=2000 buttons=1 buttons_steps=5 gpu=1 siri_orb=0 caenv=FD_MESA_DEBUG=sysmem fb_partial=0 fb_drop=0 fb_flip=1 fb_native=1 sb_fps_clamp=1
